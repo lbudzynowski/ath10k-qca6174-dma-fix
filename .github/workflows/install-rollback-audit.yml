@@ -1,0 +1,147 @@
+name: Historical build and on-disk rollback audit
+on:
+  push:
+    branches:
+      - ci/install-rollback-audit
+    paths:
+      - .github/workflows/install-rollback-audit.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:stonking-20261117.1
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Bootstrap CA certificates from the signed official archive and pin the candidate snapshot
+        run: |
+          set -euxo pipefail
+          cat /etc/os-release
+          test "$(dpkg --print-architecture)" = amd64
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          cat /etc/apt/sources.list.d/ubuntu.sources
+          ! grep -q '^Snapshot:' /etc/apt/sources.list.d/ubuntu.sources
+          sed -i '/^Signed-By:/a Snapshot: 20261220T100000Z' /etc/apt/sources.list.d/ubuntu.sources
+          true
+          cat /etc/apt/sources.list.d/ubuntu.sources
+          apt-get update
+          apt-get install -y --no-remove --no-install-recommends git patch build-essential kmod
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify repository patch checksums
+        run: |
+          set -euxo pipefail
+          git -c safe.directory="$PWD" rev-parse HEAD
+          sha256sum --strict -c SHA256SUMS
+      - name: Exact source and headers, independent compile-only test
+        run: |
+          set -euxo pipefail
+          K=7.3.0-15-generic
+          V=7.3.0-15.15
+          apt-cache policy linux-source-7.3.0 linux-headers-7.3.0-15 linux-headers-$K
+          apt-get install -y --no-remove --no-install-recommends \
+            linux-headers-7.3.0-15=$V linux-headers-$K=$V
+          test -f "/usr/src/linux-headers-$K/Module.symvers"
+          useradd --create-home --shell /bin/bash ci-builder
+          install -m 0644 patches/isolated-dma.patch /home/ci-builder/isolated-dma.patch
+          # Historical build only. No driver is loaded into the CI host kernel.
+          runuser -u ci-builder -- bash -c '
+            set -euxo pipefail
+            cd "$HOME"
+            apt download linux-source-7.3.0=7.3.0-15.15
+            test "$(dpkg-deb -f linux-source-7.3.0_7.3.0-15.15_all.deb Version)" = 7.3.0-15.15
+            sha256sum linux-source-7.3.0_7.3.0-15.15_all.deb
+            dpkg-deb -x linux-source-7.3.0_7.3.0-15.15_all.deb unpacked
+            mapfile -t tarballs < <(find unpacked -type f -name "linux-source-*.tar.*")
+            test "${#tarballs[@]}" = 1
+            tar -xf "${tarballs[0]}" --wildcards "*/drivers/net/wireless/ath/*"
+            mapfile -t sources < <(find "$HOME" -type f -path "*/drivers/net/wireless/ath/ath10k/htt_tx.c")
+            test "${#sources[@]}" = 1
+            cd "$(dirname "${sources[0]}")"
+            patch --dry-run --fuzz=0 -p1 < "$HOME/isolated-dma.patch"
+            patch --fuzz=0 -p1 < "$HOME/isolated-dma.patch"
+            grep -qx "bool ath10k_haiyan_dma_bounce;" core.c
+            sed -i "s/^bool ath10k_haiyan_dma_bounce;$/bool ath10k_haiyan_dma_bounce = true;/" core.c
+            make -C /usr/src/linux-headers-7.3.0-15-generic M="$PWD" -j2 modules > "$HOME/module-build.log" 2>&1 || { tail -100 "$HOME/module-build.log"; exit 1; }
+            tail -15 "$HOME/module-build.log"
+            printf "%s\n" "$PWD" > "$HOME/build-path"
+            modinfo -F vermagic ./ath10k_core.ko
+            modinfo -p ./ath10k_core.ko | grep "^haiyan_dma_bounce:"
+            modinfo -F vermagic ./ath10k_pci.ko
+            sha256sum ath10k_core.ko ath10k_pci.ko
+          '
+      - name: Real module index and rollback, with injected failures (disposable container)
+        run: |
+          set -euxo pipefail
+          K=7.3.0-15-generic
+          D=/lib/modules/$K/updates/qca6174-dma-experiment
+          S=/lib/modules/$K/kernel/drivers/net/wireless/ath/ath10k
+          test "$(uname -r)" != "$K"
+          # The signed module package is extracted into the disposable container only.
+          # No install hooks, no initramfs edits, no insmod, and no host mounts.
+          mkdir /tmp/stock-package
+          cd /tmp/stock-package
+          apt download linux-modules-$K=7.3.0-15.15
+          dpkg-deb -x linux-modules-$K*.deb /
+          cd "$GITHUB_WORKSPACE"
+          test -f "$S/ath10k_core.ko.zst"
+          test -f "$S/ath10k_pci.ko.zst"
+          sha256sum "$S/ath10k_core.ko.zst" "$S/ath10k_pci.ko.zst" > /tmp/stock.sha
+          depmod -a "$K"
+          for m in ath10k_core ath10k_pci; do
+            test "$(realpath "$(modinfo -k "$K" -n "$m")")" = "$(realpath "$S/$m.ko.zst")"
+          done
+          B=$(cat /home/ci-builder/build-path)
+          mkdir -p "$(dirname "$D")"
+          mkdir -m0755 "$D"
+          install -m0644 "$B/ath10k_core.ko" "$B/ath10k_pci.ko" "$D/"
+          (cd "$D"; sha256sum ath10k_core.ko ath10k_pci.ko > SHA256SUMS; chmod 0644 SHA256SUMS)
+          cp "$D/SHA256SUMS" /tmp/overrides.sha
+          depmod -a "$K"
+          assert_selected() {
+            for m in ath10k_core ath10k_pci; do
+              test "$(realpath "$(modinfo -k "$K" -n "$m")")" = "$(realpath "$1/$m.ko")"
+            done
+          }
+          assert_selected "$D"
+          # Explicit fault injection in a disposable container, ONLY around actual rollback.
+          # First depmod fails; recovery depmod delegates to the real command.
+          real_depmod=$(command -v depmod)
+          real_rm=$(command -v rm)
+          mkdir /tmp/inject-depmod /tmp/inject-rm
+          printf '#!/bin/bash\nif [[ ! -e /tmp/depmod-failed-once ]]; then touch /tmp/depmod-failed-once; exit 91; fi\nexec %q "$@"\n' "$real_depmod" > /tmp/inject-depmod/depmod
+          chmod 0755 /tmp/inject-depmod/depmod
+          if PATH="/tmp/inject-depmod:$PATH" bash scripts/modules.sh rollback; then
+            echo "Expected rollback to fail"; exit 1
+          fi
+          test -f /tmp/depmod-failed-once
+          (cd "$D"; sha256sum --strict -c /tmp/overrides.sha)
+          assert_selected "$D"
+          echo "Injected depmod failure recovered exact staged overrides"
+          # Remove one file then fail, exercising partial deletion recovery.
+          printf '#!/bin/bash\nif [[ "$1" == -- && "$2" == %q && ! -e /tmp/rm-failed-once ]]; then touch /tmp/rm-failed-once; %q -- "$2"; exit 92; fi\nexec %q "$@"\n' "$D/ath10k_core.ko" "$real_rm" "$real_rm" > /tmp/inject-rm/rm
+          chmod 0755 /tmp/inject-rm/rm
+          if PATH="/tmp/inject-rm:$PATH" bash scripts/modules.sh rollback; then
+            echo "Expected rollback to fail"; exit 1
+          fi
+          test -f /tmp/rm-failed-once
+          (cd "$D"; sha256sum --strict -c /tmp/overrides.sha)
+          assert_selected "$D"
+          echo "Injected partial deletion recovered exact staged overrides"
+          bash scripts/modules.sh rollback
+          test ! -e "$D"
+          sha256sum -c /tmp/stock.sha
+          for m in ath10k_core ath10k_pci; do
+            test "$(realpath "$(modinfo -k "$K" -n "$m")")" = "$(realpath "$S/$m.ko.zst")"
+          done
+          echo "ON-DISK ROLLBACK PASS (no module loading, no hardware or network validation)"
