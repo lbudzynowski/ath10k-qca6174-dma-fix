@@ -1,0 +1,73 @@
+name: Authenticate archived source audit
+on:
+  push:
+    branches:
+      - ci/source-integrity-audit
+    paths:
+      - .github/workflows/source-integrity-audit.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:stonking-20261117.1
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Bootstrap CA certificates from the signed official archive and pin the candidate snapshot
+        run: |
+          set -euxo pipefail
+          cat /etc/os-release
+          test "$(dpkg --print-architecture)" = amd64
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          cat /etc/apt/sources.list.d/ubuntu.sources
+          ! grep -q '^Snapshot:' /etc/apt/sources.list.d/ubuntu.sources
+          sed -i '/^Signed-By:/a Snapshot: 20261220T100000Z' /etc/apt/sources.list.d/ubuntu.sources
+          true
+          cat /etc/apt/sources.list.d/ubuntu.sources
+          apt-get update
+          apt-get install -y --no-remove --no-install-recommends git patch
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify repository patch checksums
+        run: |
+          set -euxo pipefail
+          git -c safe.directory="$PWD" rev-parse HEAD
+          sha256sum --strict -c SHA256SUMS
+      - name: Authenticate audited source files against the signed archive
+        run: |
+          set -euxo pipefail
+          mkdir /tmp/source-audit
+          cd /tmp/source-audit
+          apt download linux-source-7.3.0=7.3.0-15.15
+          echo 'd684cce14481d05dfe8ed90dd14dd040da079eeb32bc64c1a26f7a7c76b5d07c  linux-source-7.3.0_7.3.0-15.15_all.deb' | sha256sum --strict -c -
+          dpkg-deb -x linux-source-7.3.0_7.3.0-15.15_all.deb unpacked
+          mapfile -t tarballs < <(find unpacked -type f -name 'linux-source-*.tar.*')
+          test "${#tarballs[@]}" = 1
+          tar -xf "${tarballs[0]}" --wildcards '*/drivers/net/wireless/ath/*'
+          mapfile -t sources < <(find . -type f -path '*/drivers/net/wireless/ath/ath10k/htt_tx.c')
+          test "${#sources[@]}" = 1
+          cd "$(dirname "${sources[0]}")"
+          cat <<'HASHES' | sha256sum --strict -c -
+          ffe4b957547161ed3a184689f55daa8db378b88248416f5d9e331d310198b506  core.h
+          e36c575f6ad996d58d1cbbd0b813a9c5f350a068d18fe92882ac397b9ba722c2  core.c
+          0e201ffc94c0634f0e2e850f2013542dc00ebd948d28cb4a75981d25cbb463bb  htt_tx.c
+          58d707e349ab6efeb4a447c8f7189a9150a4e4d5d92ce5b8f8209b03e45ac477  txrx.c
+          37c0f3ac3774f5acd46594f06e20066102f828876e69c2863a52399c6a4073b7  pci.c
+          a72f51ea1547c45bd4f4030a45f7580f67dec8a9ba1f185b3707d84f893d7443  ce.c
+          e99b6749933719a39037645385ea88be181b380f1135d62aea07c0b474a8236c  mac.c
+          68a4fedc3d0cd815c209dda9c0eb3aa3869bd3d35847c633e0c458ba53c320f4  wmi.c
+          HASHES
+          echo 'Audited source hashes match exact signed Ubuntu source'
+          sed -n '/^static void ath10k_pci_hif_stop(/,/^int ath10k_pci_hif_exchange_bmi_msg(/p' pci.c
+          sed -n '/^static int ath10k_pci_safe_chip_reset(struct ath10k \*ar)$/,/^static int ath10k_pci_qca988x_chip_reset(/p' pci.c
+          grep -nE 'pci_soft_reset = ath10k_pci_warm_reset|pci_hard_reset = ath10k_pci_qca6174_chip_reset' pci.c
