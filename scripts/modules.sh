@@ -100,13 +100,28 @@ case $1 in
   # Keep a root-private copy outside the module tree until indexing succeeds.
   stage=$(mktemp -d /var/tmp/qca6174-rollback.XXXXXXXX)
   cp -a -- "$DEST" "$stage/original"
+  # Arm recovery BEFORE the first destructive action, including partial deletion.
+  restore_on_failure() {
+    local rc=$?
+    set +e
+    if [[ $rc != 0 ]]; then
+      if [[ ! -e "$DEST" && ! -L "$DEST" ]]; then mkdir -m 0755 -- "$DEST"; fi
+      if [[ -d "$DEST" && ! -L "$DEST" && $(stat -c '%u:%a' "$DEST") = 0:755 ]]; then
+        for f in SHA256SUMS ath10k_core.ko ath10k_pci.ko; do
+          install -m 0644 "$stage/original/$f" "$DEST/$f" || printf 'CRITICAL: failed restoring %s\n' "$f" >&2
+        done
+        depmod -a "$K" || printf 'CRITICAL: depmod failed; repair before reboot.\n' >&2
+      fi
+      printf 'Rollback incomplete; root-private recovery copy retained at %s/original. Inspect before reboot.\n' "$stage" >&2
+    fi
+    return "$rc"
+  }
+  trap restore_on_failure EXIT
   rm -- "$DEST/ath10k_core.ko" "$DEST/ath10k_pci.ko" "$DEST/SHA256SUMS"
   rmdir "$DEST"
-  if ! depmod -a "$K" || ! stock_selected; then
-    cp -a -- "$stage/original" "$DEST"
-    depmod -a "$K" || printf 'CRITICAL: depmod failed; repair before reboot.\n' >&2
-    die "Rollback indexing failed; original override restored, recovery copy retained at $stage/original"
-  fi
+  depmod -a "$K"
+  stock_selected || die 'Rollback index does not select stock modules'
+  trap - EXIT
   rm -- "$stage/original/ath10k_core.ko" "$stage/original/ath10k_pci.ko" "$stage/original/SHA256SUMS"
   rmdir "$stage/original" "$stage"
   for m in "${mods[@]}"; do modinfo -k "$K" -n "$m"; done
