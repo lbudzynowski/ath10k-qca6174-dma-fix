@@ -37,6 +37,9 @@ The historical patch checks QCA6174 hw3.2, PCI, the 00309 firmware version strin
 
 The original diagnostics were performed against the exact Ubuntu source and built against its installed headers. The three historical patches have independent zero-fuzz dry-run validation against that source subset. The public reproduction helpers have syntax/dry-run checks, not independent full hardware testing. [GitHub-hosted CI run 50626754611/job 156216305764](https://github.com/lbudzynowski/ath10k-qca6174-dma-fix/actions/runs/50626754611/job/156216305764) compiled the default-off isolated-page patch from the signed Ubuntu snapshot `20261220T100000Z` (source and headers `7.3.0-15.15`) with zero-fuzz patch application, matching `7.3.0-15-generic` vermagic and the experimental module parameter present. The [CI revision](https://github.com/lbudzynowski/ath10k-qca6174-dma-fix/tree/8089f98a1b48106e53f72b2f52c952b6071f0513) differs from the [reviewed patch revision](https://github.com/lbudzynowski/ath10k-qca6174-dma-fix/tree/ee0bd5c2b3a08be1ffc6044890cf8724e3f0465d) only by a workflow file. Compiler-name and pahole warnings and BTF skip did not prevent successful compilation. CI did not load either module, test the installer, exercise the historical default-on build, or access hardware.
 
+
+**Follow-up:** [Independent historical-default build and actual on-disk rollback test](evidence/followup-review.md) passed, including recovery from injected depmod failure and partial deletion. This does not test the physical network or live installer. Static DMA teardown audit and its limitations are included; installation remains subject to independent review.
+
 ## Reproduce
 
 ### 0. Before changing anything
