@@ -1,0 +1,79 @@
+name: Isolated signed-source reproduction (experimental)
+on:
+  push:
+    branches:
+      - ci/isolated-snapshot-reproduction
+    paths:
+      - .github/workflows/isolated-reproduction.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:stonking-20261117.1
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Bootstrap CA certificates from the signed official archive and pin the candidate snapshot
+        run: |
+          set -euxo pipefail
+          cat /etc/os-release
+          test "$(dpkg --print-architecture)" = amd64
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          cat /etc/apt/sources.list.d/ubuntu.sources
+          ! grep -q '^Snapshot:' /etc/apt/sources.list.d/ubuntu.sources
+          sed -i '/^Signed-By:/a Snapshot: 20261220T100000Z' /etc/apt/sources.list.d/ubuntu.sources
+          true
+          cat /etc/apt/sources.list.d/ubuntu.sources
+          apt-get update
+          apt-get install -y --no-remove --no-install-recommends git patch build-essential kmod
+      - uses: actions/checkout@11bd71901bbe5b16300ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify repository patch checksums
+        run: |
+          set -euxo pipefail
+          git rev-parse HEAD
+          sha256sum --strict -c SHA256SUMS
+      - name: Exact source and headers, independent compile-only test
+        run: |
+          set -euxo pipefail
+          K=7.3.0-15-generic
+          V=7.3.0-15.15
+          apt-cache policy linux-source-7.3.0 linux-headers-7.3.0-15 linux-headers-$K
+          apt-get install -y --no-remove --no-install-recommends \
+            linux-headers-7.3.0-15=$V linux-headers-$K=$V
+          test -f "/usr/src/linux-headers-$K/Module.symvers"
+          useradd --create-home --shell /bin/bash ci-builder
+          install -m 0644 patches/isolated-dma.patch /home/ci-builder/isolated-dma.patch
+          # Compile only, using exact target headers; the hosted runner kernel is different.
+          # The live installer and reconnect tests are deliberately NOT used.
+          runuser -u ci-builder -- bash -c '
+            set -euxo pipefail
+            cd "$HOME"
+            apt download linux-source-7.3.0=7.3.0-15.15
+            test "$(dpkg-deb -f linux-source-7.3.0_7.3.0-15.15_all.deb Version)" = 7.3.0-15.15
+            sha256sum linux-source-7.3.0_7.3.0-15.15_all.deb
+            dpkg-deb -x linux-source-7.3.0_7.3.0-15.15_all.deb unpacked
+            mapfile -t tarballs < <(find unpacked -type f -name "linux-source-*.tar.*")
+            test "${#tarballs[@]}" = 1
+            tar -xf "${tarballs[0]}" --wildcards "*/drivers/net/wireless/ath/*"
+            mapfile -t sources < <(find "$HOME" -type f -path "*/drivers/net/wireless/ath/ath10k/htt_tx.c")
+            test "${#sources[@]}" = 1
+            cd "$(dirname "${sources[0]}")"
+            patch --dry-run --fuzz=0 -p1 < "$HOME/isolated-dma.patch"
+            patch --fuzz=0 -p1 < "$HOME/isolated-dma.patch"
+            make -C /usr/src/linux-headers-7.3.0-15-generic M="$PWD" -j2 modules
+            modinfo -F vermagic ./ath10k_core.ko
+            modinfo -p ./ath10k_core.ko | grep "^haiyan_dma_bounce:"
+            modinfo -F vermagic ./ath10k_pci.ko
+            sha256sum ath10k_core.ko ath10k_pci.ko
+          '
