@@ -41,7 +41,7 @@ jobs:
       - name: Verify repository patch checksums
         run: |
           set -euxo pipefail
-          git rev-parse HEAD
+          git -c safe.directory="$PWD" rev-parse HEAD
           sha256sum --strict -c SHA256SUMS
       - name: Exact source and headers, independent compile-only test
         run: |
