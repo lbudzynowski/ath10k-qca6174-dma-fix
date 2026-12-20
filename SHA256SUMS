@@ -1,0 +1,3 @@
+bd0f4e2081ef07898a78ad8c7e575e81c1ba0b0de452c32ecb7b62f40284a099  patches/dma-hold-failed.patch
+46661c2d6b956241c3180bcc589371f6dede6e4b9f4aa9f817515b665ea45890  patches/isolated-dma.patch
+7f7e7ade080bb86930d72e5442ba709dcf605db8b4dc5928ba8dce0e0f45656d  patches/sw-pmf-failed.patch

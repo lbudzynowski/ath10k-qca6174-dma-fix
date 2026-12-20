@@ -1,0 +1,127 @@
+--- a/core.h
++++ b/core.h
+@@ -118,6 +118,7 @@
+ 	ATH10K_SKB_F_QOS = BIT(4),
+ 	ATH10K_SKB_F_RAW_TX = BIT(5),
+ 	ATH10K_SKB_F_NOACK_TID = BIT(6),
++	ATH10K_SKB_F_HAIYAN_DMA_HOLD = BIT(7),
+ };
+ 
+ struct ath10k_skb_cb {
+@@ -1337,6 +1338,7 @@
+ }
+ 
+ extern unsigned int ath10k_frame_mode;
++extern unsigned int ath10k_haiyan_dma_hold_ms;
+ extern unsigned long ath10k_coredump_mask;
+ 
+ void ath10k_core_napi_sync_disable(struct ath10k *ar);
+--- a/core.c
++++ b/core.c
+@@ -34,6 +34,7 @@
+ EXPORT_SYMBOL(ath10k_debug_mask);
+ 
+ static unsigned int ath10k_cryptmode_param;
++unsigned int ath10k_haiyan_dma_hold_ms;
+ static bool uart_print;
+ static bool skip_otp;
+ static bool fw_diag_log;
+@@ -47,6 +48,7 @@
+ /* FIXME: most of these should be readonly */
+ module_param_named(debug_mask, ath10k_debug_mask, uint, 0644);
+ module_param_named(cryptmode, ath10k_cryptmode_param, uint, 0644);
++module_param_named(haiyan_dma_hold_ms, ath10k_haiyan_dma_hold_ms, uint, 0444);
+ module_param(uart_print, bool, 0644);
+ module_param(skip_otp, bool, 0644);
+ module_param(fw_diag_log, bool, 0644);
+@@ -57,6 +59,7 @@
+ MODULE_PARM_DESC(uart_print, "Uart target debugging");
+ MODULE_PARM_DESC(skip_otp, "Skip otp failure for calibration in testmode");
+ MODULE_PARM_DESC(cryptmode, "Crypto mode: 0-hardware, 1-software");
++MODULE_PARM_DESC(haiyan_dma_hold_ms, "Diagnostic QCA6174 protected HTT TX DMA hold in ms (0-5)");
+ MODULE_PARM_DESC(frame_mode,
+ 		 "Datapath frame mode (0: raw, 1: native wifi (default), 2: ethernet)");
+ MODULE_PARM_DESC(coredump_mask, "Bitfield of what to include in firmware crash file");
+--- a/htt_tx.c
++++ b/htt_tx.c
+@@ -1425,6 +1425,17 @@
+ 		     ieee80211_is_deauth(hdr->frame_control) ||
+ 		     ieee80211_is_disassoc(hdr->frame_control)) &&
+ 		     ieee80211_has_protected(hdr->frame_control)) {
++			/* Mark only the affected hardware, firmware and HTT
++			 * management frames. DMA direction is unchanged.
++			 */
++			if (ath10k_haiyan_dma_hold_ms &&
++			    txmode == ATH10K_HW_TXRX_MGMT &&
++			    QCA_REV_6174(ar) &&
++			    ar->target_version == QCA6174_HW_3_2_VERSION &&
++			    ar->hif.bus == ATH10K_BUS_PCI &&
++			    !strcmp(ar->running_fw->fw_file.fw_version,
++				    "WLAN.RM.4.4.1-00309-"))
++				skb_cb->flags |= ATH10K_SKB_F_HAIYAN_DMA_HOLD;
+ 			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+ 		} else if (!(skb_cb->flags & ATH10K_SKB_F_NO_HWCRYPT) &&
+ 			   txmode == ATH10K_HW_TXRX_RAW &&
+@@ -1440,6 +1451,10 @@
+ 		res = -EIO;
+ 		goto err_free_msdu_id;
+ 	}
++
++	if (skb_cb->flags & ATH10K_SKB_F_HAIYAN_DMA_HOLD)
++		ath10k_info(ar, "haiyan-hold: map id=%u dma=%pad len=%u\n",
++			    msdu_id, &skb_cb->paddr, msdu->len);
+ 
+ 	if (unlikely(info->flags & IEEE80211_TX_CTL_TX_OFFCHAN))
+ 		freq = ar->scan.roc_freq;
+--- a/txrx.c
++++ b/txrx.c
+@@ -4,6 +4,8 @@
+  * Copyright (c) 2011-2016 Qualcomm Atheros, Inc.
+  * Copyright (c) 2018, The Linux Foundation. All rights reserved.
+  */
++
++#include <linux/delay.h>
+ 
+ #include "core.h"
+ #include "txrx.h"
+@@ -81,6 +83,24 @@
+ 	}
+ 
+ 	flags = skb_cb->flags;
++	/* Diagnostic analogue of the HTC delayed-unmap workaround.
++	 * Retain the MSDU ID and pending count until the bounded delay
++	 * expires. Never delay synthetic DISCARD cleanup. This is an
++	 * opt-in test only; do not use a busy wait here in production.
++	 */
++	if ((flags & ATH10K_SKB_F_HAIYAN_DMA_HOLD) &&
++	    (tx_done->status == HTT_TX_COMPL_STATE_ACK ||
++	     tx_done->status == HTT_TX_COMPL_STATE_NOACK)) {
++		unsigned int hold = min(ath10k_haiyan_dma_hold_ms, 5U);
++
++		ath10k_info(ar,
++			    "haiyan-hold: begin id=%u dma=%pad len=%u status=%u hold=%u ms\n",
++			    tx_done->msdu_id, &skb_cb->paddr, msdu->len,
++			    tx_done->status, hold);
++		mdelay(hold);
++		ath10k_info(ar, "haiyan-hold: end id=%u dma=%pad\n",
++			    tx_done->msdu_id, &skb_cb->paddr);
++	}
+ 	ath10k_htt_tx_free_msdu_id(htt, tx_done->msdu_id);
+ 	ath10k_htt_tx_dec_pending(htt);
+ 	spin_unlock_bh(&htt->tx_lock);
+@@ -91,8 +111,14 @@
+ 					       skb_cb->airtime_est, 0);
+ 	rcu_read_unlock();
+ 
+-	if (ar->bus_param.dev_type != ATH10K_DEV_TYPE_HL)
++	if (ar->bus_param.dev_type != ATH10K_DEV_TYPE_HL) {
++		if (flags & ATH10K_SKB_F_HAIYAN_DMA_HOLD)
++			ath10k_info(ar,
++				    "haiyan-hold: unmap id=%u dma=%pad status=%u\n",
++				    tx_done->msdu_id, &skb_cb->paddr,
++				    tx_done->status);
+ 		dma_unmap_single(dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
++	}
+ 
+ 	ath10k_report_offchan_tx(htt->ar, msdu);
+ 

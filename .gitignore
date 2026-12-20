@@ -1,0 +1,9 @@
+*.deb
+*.ddeb
+*.ko
+*.log
+*.o
+*.tar.*
+*.zip
+/build/
+/work/
