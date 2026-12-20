@@ -36,3 +36,10 @@ Verified [job 156249340772](https://github.com/lbudzynowski/ath10k-qca6174-dma-f
 ### Exact Ubuntu source authentication
 
 The archived-file hashes above were independently verified against the signed Ubuntu snapshot source archive in [CI job 156251956989](https://github.com/lbudzynowski/ath10k-qca6174-dma-fix/actions/runs/50638139952/job/156251956989), commit `a3ab3df226002cccdc09aa1aec2c8008907b98de`. The first run failed only because Ubuntu tar's lbzip2 decompressor was missing; the corrected run passed. Full log: source DEB hash OK, core.h, core.c, htt_tx.c, txrx.c, pci.c, ce.c, mac.c, wmi.c all OK (8/8). The job printed the stock HIF stop and safe-reset wrapper; the discarded reset return is confirmed in the exact source. This authenticates the audit input but is not a proof of DMA quiescence. It does not lift the hardware installation gate.
+
+
+## Same-device follow-up — 2026-12-20
+
+The operator supplied a read-only post-boot check on the original host (Linux 7.3.0-15-generic). The boot journal observation extends from 12:34 to at least 15:47 local time (over three hours). System and user failed-unit lists were empty. These are filtered logs from the original host, not independent hardware reproduction or a new controlled install/rollback test.
+
+`haiyan_dma_bounce=Y`, IOMMU group `DMA-FQ`, station authorized `yes` and MFP `yes`. The supplied filter returned one peer-stats timeout at 12:34:29 and five bounce completions (12:36:34, 12:45:07, 12:52:01, 13:03:10, 15:47:53): all `status=1`, persistent changed-byte counts 2, 1, 2, 2, 2, all `outside=0`. No matching DMAR fault lines were returned. This corroborates the earlier same-device tests but does not prove that no writes occurred outside the payload, that firmware is safe under reset failure, or that protected frames were cryptographically correct. No new hardware installation or stock-module rollback was performed for this observation.
