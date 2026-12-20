@@ -4,6 +4,9 @@ This is an experimental reproduction, not a security advisory or proposed final 
 
 **Review verdict (2026-12-20):** OK to share a limited research note; STOP for installation. Independent compile-only [CI](https://github.com/lbudzynowski/ath10k-qca6174-dma-fix/actions/runs/50626754611/job/156216305764) succeeded on the default-off patch against exact signed source and headers `7.3.0-15.15` at snapshot `20261220T100000Z`; zero-fuzz apply, both vermagic strings and parameter verified. No module was loaded, no installer or historical default-on build was exercised, and no physical hardware or full rollback was tested. Do not install on the basis of the note.
 
+
+**Follow-up:** [Independent historical-default build and actual on-disk rollback test](evidence/followup-review.md) passed, including recovery from injected depmod failure and partial deletion. This does not test the physical network or live installer. Static DMA teardown audit and its limitations are included; installation remains subject to independent review.
+
 1. Does the isolated-page DMA ownership and direction pairing obey DMA API rules for all completion/error/teardown paths, including discard, recovery, pending TX cleanup and suspend?
 2. Audit the packed skb control block and its union with ucast_cipher for size/architecture alignment and preservation of semantics. The supported build is only amd64.
 3. Is the fw/target/PCI/mgmt/protected-frame scope sufficiently narrow? Is hardware-generated CCMP MIC handling valid for all selected frame classes, including off-channel?
