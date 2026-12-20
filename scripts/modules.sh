@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: ISC
+# Historical persistence experiment. NOT an approved production installation.
 set -euo pipefail
 export LC_ALL=C
 die() { printf '%s\n' "$*" >&2; exit 1; }
 K=7.3.0-15-generic
 DEST="/lib/modules/$K/updates/qca6174-dma-experiment"
 STOCK="/lib/modules/$K/kernel/drivers/net/wireless/ath/ath10k"
-[[ $EUID = 0 && $# -ge 1 ]] || die 'Usage: sudo bash scripts/modules.sh install WORK_DIRECTORY | rollback'
+[[ $EUID = 0 && $# -ge 1 ]] || die 'Usage: sudo bash scripts/modules.sh install WORK_DIRECTORY --historical-experiment | rollback'
 mods=(ath10k_core ath10k_pci)
 source /etc/os-release
 [[ $ID = ubuntu && $VERSION_CODENAME = stonking && $(dpkg --print-architecture) = amd64 ]] || die 'Unsupported system'
-for m in "${mods[@]}"; do
-  test -f "$STOCK/$m.ko.zst" || die "Stock module missing: $m"
-done
+for m in "${mods[@]}"; do test -f "$STOCK/$m.ko.zst" || die "Stock module missing: $m"; done
 verify_manifest() {
   [[ -f SHA256SUMS && ! -L SHA256SUMS ]] || die 'Missing or unsafe manifest'
   [[ $(wc -l < SHA256SUMS) = 2 ]] || die 'Unexpected manifest size'
@@ -22,56 +21,95 @@ verify_manifest() {
   done
   sha256sum --strict -c SHA256SUMS
 }
+stock_selected() {
+  for m in "${mods[@]}"; do
+    [[ $(realpath "$(modinfo -k "$K" -n "$m")") = "$(realpath "$STOCK/$m.ko.zst")" ]] || return 1
+  done
+}
+verify_owned() {
+  [[ -d "$DEST" && ! -L "$DEST" && $(stat -c '%u:%a' "$DEST") = 0:755 ]] || die 'Unexpected override directory ownership/mode'
+  [[ $(find "$DEST" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort) = $'SHA256SUMS\nath10k_core.ko\nath10k_pci.ko' ]] || die 'Unexpected override directory files'
+  for f in SHA256SUMS ath10k_core.ko ath10k_pci.ko; do
+    [[ -f "$DEST/$f" && ! -L "$DEST/$f" && $(stat -c '%u:%a' "$DEST/$f") = 0:644 ]] || die 'Unexpected file ownership/mode'
+  done
+  (cd "$DEST" && verify_manifest)
+}
 case $1 in
  install)
-  [[ $# = 2 && $(uname -r) = "$K" ]] || die 'Run only on the exact tested kernel'
+  [[ $# = 3 && $3 = --historical-experiment && $(uname -r) = "$K" ]] || die 'This is an opt-in historical experiment on the exact tested kernel, not general deployment'
+  [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]] || die 'Invoke via sudo from the unprivileged builder account'
   [[ ! -e "$DEST" && ! -L "$DEST" ]] || die 'An override already exists; stop'
   [[ $(mokutil --sb-state) = *'SecureBoot disabled'* ]] || die 'Secure Boot not confirmed already disabled; stop, do not weaken security'
   mapfile -t devices < <(for d in /sys/bus/pci/devices/*; do
-    if [[ $(cat "$d/vendor") = 0x168c && $(cat "$d/device") = 0x003e && $(cat "$d/revision") = 0x32 ]]; then printf '%s\n' "$d"; fi
+    if [[ $(cat "$d/vendor") = 0x168c && $(cat "$d/device") = 0x003e && $(cat "$d/revision") = 0x32 && $(cat "$d/subsystem_vendor") = 0x1028 && $(cat "$d/subsystem_device") = 0x0310 ]]; then printf '%s\n' "$d"; fi
   done)
-  [[ ${#devices[@]} = 1 ]] || die 'Expected exactly one tested QCA6174 PCI device'
+  [[ ${#devices[@]} = 1 ]] || die 'Expected exactly one tested QCA6174 Dell PCI subsystem'
   dev=${devices[0]}
   group=$(cat "$dev/iommu_group/type")
   [[ $group = DMA || $group = DMA-FQ ]] || die 'IOMMU mode not as expected'
   logs=$(journalctl -b -k --no-pager)
-  grep -F "ath10k_pci ${dev##*/}: firmware ver WLAN.RM.4.4.1-00309- api 6" <<< "$logs" || die 'Cannot confirm tested firmware in current boot'
+  grep -F "ath10k_pci ${dev##*/}: firmware ver WLAN.RM.4.4.1-00309- api 6" <<< "$logs" | grep -F 'crc32 0793bcf2' || die 'Cannot confirm tested firmware CRC32/name'
+  grep -F "ath10k_pci ${dev##*/}: board_file api 2" <<< "$logs" | grep -F 'crc32 d2863f91' || die 'Cannot confirm tested board CRC32'
   command -v lsinitrd >/dev/null || die 'Need lsinitrd to check current initramfs; stop'
   contents=$(lsinitrd "/boot/initrd.img-$K")
   if grep -qi ath10k <<< "$contents"; then die 'ath10k in initramfs: unsupported installation path'; fi
-  build=$(cd "$2/ath/ath10k" && pwd)
-  (cd "$build" && verify_manifest)
-  for m in "${mods[@]}"; do
-    [[ $(realpath "$(modinfo -k "$K" -n "$m")") = "$(realpath "$STOCK/$m.ko.zst")" ]] || die "Already overridden: $m"
-    [[ $(modinfo -F vermagic "$build/$m.ko") = "$K "* ]] || die 'ABI mismatch'
-  done
-  modinfo -p "$build/ath10k_core.ko" | grep '^haiyan_dma_bounce:' || die 'Wrong core module'
-  mkdir -p "$DEST"
-  undo_install() { rm -f -- "$DEST/ath10k_core.ko" "$DEST/ath10k_pci.ko" "$DEST/SHA256SUMS"; rmdir "$DEST" || true; depmod -a "$K" || true; }
+  stock_selected || die 'Existing override; stop'
+  # Read as builder, never as root from mutable/untrusted input paths.
+  # Verify the exact copied bytes INSIDE a root-only staging directory.
+  build=$(runuser -u "$SUDO_USER" -- realpath -e -- "$2/ath/ath10k")
+  stage=$(mktemp -d /var/tmp/qca6174-stage.XXXXXXXX)
+  installed=0
+  undo_install() {
+    local rc=$?
+    set +e
+    if [[ $installed = 1 ]]; then
+      rm -f -- "$DEST/ath10k_core.ko" "$DEST/ath10k_pci.ko" "$DEST/SHA256SUMS"
+      rmdir "$DEST"
+      depmod -a "$K" || printf 'CRITICAL: depmod failed; repair from local recovery console before reboot.\n' >&2
+    fi
+    rm -f -- "$stage/ath10k_core.ko" "$stage/ath10k_pci.ko" "$stage/SHA256SUMS"
+    rmdir "$stage"
+    return "$rc"
+  }
   trap undo_install EXIT
-  for m in "${mods[@]}"; do install -m 0644 "$build/$m.ko" "$DEST/$m.ko"; done
-  (cd "$DEST" && sha256sum ath10k_core.ko ath10k_pci.ko > SHA256SUMS)
+  for f in SHA256SUMS ath10k_core.ko ath10k_pci.ko; do
+    runuser -u "$SUDO_USER" -- cat -- "$build/$f" > "$stage/$f"
+    chmod 0644 "$stage/$f"
+  done
+  (cd "$stage" && verify_manifest)
+  for m in "${mods[@]}"; do
+    [[ $(modinfo -F vermagic "$stage/$m.ko") = "$K "* ]] || die 'ABI mismatch'
+  done
+  modinfo -p "$stage/ath10k_core.ko" | grep '^haiyan_dma_bounce:' || die 'Wrong core module'
+  mkdir -p -- "$(dirname "$DEST")"
+  mkdir -m 0755 -- "$DEST"
+  installed=1
+  for f in SHA256SUMS ath10k_core.ko ath10k_pci.ko; do install -m 0644 "$stage/$f" "$DEST/$f"; done
+  verify_owned
   depmod -a "$K"
   for m in "${mods[@]}"; do
     [[ $(realpath "$(modinfo -k "$K" -n "$m")") = "$(realpath "$DEST/$m.ko")" ]] || die "Override resolution failed: $m"
     modinfo -k "$K" -n "$m"
   done
-  trap - EXIT
-  printf 'Installed exactly two overrides. Reboot manually when ready.\n'
+  installed=0
+  printf 'Installed exactly two historical experimental overrides. Reboot manually only when ready.\n'
   ;;
  rollback)
   [[ $# = 1 ]] || die 'rollback takes no extra argument'
-  test -d "$DEST" || die 'Override directory not found'
-  (cd "$DEST" && verify_manifest)
-  # Restrict removal to the files installed by this script.
-  [[ $(find "$DEST" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort) = $'SHA256SUMS\nath10k_core.ko\nath10k_pci.ko' ]] || die 'Unexpected override directory files; inspect manually'
+  verify_owned
+  # Keep a root-private copy outside the module tree until indexing succeeds.
+  stage=$(mktemp -d /var/tmp/qca6174-rollback.XXXXXXXX)
+  cp -a -- "$DEST" "$stage/original"
   rm -- "$DEST/ath10k_core.ko" "$DEST/ath10k_pci.ko" "$DEST/SHA256SUMS"
   rmdir "$DEST"
-  depmod -a "$K"
-  for m in "${mods[@]}"; do
-    [[ $(realpath "$(modinfo -k "$K" -n "$m")") = "$(realpath "$STOCK/$m.ko.zst")" ]] || die "Stock resolution mismatch: $m"
-    modinfo -k "$K" -n "$m"
-  done
+  if ! depmod -a "$K" || ! stock_selected; then
+    cp -a -- "$stage/original" "$DEST"
+    depmod -a "$K" || printf 'CRITICAL: depmod failed; repair before reboot.\n' >&2
+    die "Rollback indexing failed; original override restored, recovery copy retained at $stage/original"
+  fi
+  rm -- "$stage/original/ath10k_core.ko" "$stage/original/ath10k_pci.ko" "$stage/original/SHA256SUMS"
+  rmdir "$stage/original" "$stage"
+  for m in "${mods[@]}"; do modinfo -k "$K" -n "$m"; done
   printf 'Stock modules restored on disk. Reboot manually when ready.\n'
   ;;
  *) die 'Invalid command';;

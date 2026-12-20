@@ -2,6 +2,8 @@
 
 Experimental, narrowly scoped driver workaround and reproduction for repeated Intel IOMMU DMAR write faults from Qualcomm Atheros QCA6174 hw3.2 when protected management frames are transmitted. **Not a production or upstream-approved fix.** The primary goal is a reviewable diagnosis and reproducible test, without disabling PMF, WPA3, or Intel IOMMU. Use only a local test system with the exact supported baseline, a rollback path, and a working alternative network connection.
 
+**Review status:** Independent review found blockers for a general installation guide. This is a research reproduction record, not a recommendation to install on another system; independent clean-source build and hardware validation remain open.
+
 ## Tested baseline
 
 | Item | Observed value |
@@ -31,7 +33,7 @@ A 42-byte management frame mapped DMA_TO_DEVICE lies in the same 4 KiB IOVA page
 | 5 ms DMA hold | Fault before completion/unmap; rejected |
 | Isolated DMA page | No matching fault in observed tests with MFP and IOMMU intact |
 
-The narrow patch checks QCA6174 hw3.2, PCI, the exact 00309 firmware and protected management HTT TX. The original skb stays mapped only as usual for all other frames. For eligible protected management frames it zero-initializes the extra MIC storage, copies into an isolated page, maps that page bidirectionally, and releases/zeros it on completion/error. The DMA mapping is limited to the separate page, **not** broadened to arbitrary skb pages or the whole system. Allocation/mapping failure falls back to the original path and the error may recur. This is a workaround for the observed fault, not a proven correction of firmware internals. See [sanitized evidence](evidence/results.md) and [review limitations](REVIEW.md).
+The historical patch checks QCA6174 hw3.2, PCI, the 00309 firmware version string and protected management HTT TX; it does not check the board/subsystem CRC within the driver. The experimental install helper is stricter and checks the exact observed Dell PCI subsystem plus logged firmware/board CRC32. The original skb stays mapped only as usual for all other frames. For eligible protected management frames it zero-initializes the extra MIC storage, copies into an isolated page, maps that page bidirectionally, and releases/zeros it on completion/error. The DMA mapping is limited to the separate page, **not** broadened to arbitrary skb pages or the whole system. Allocation/mapping failure falls back to the original path and the error may recur. This is a workaround for the observed fault, not a proven correction of firmware internals. See [sanitized evidence](evidence/results.md) and [review limitations](REVIEW.md).
 
 The original diagnostics were performed against the exact Ubuntu source and built against its installed headers. The three historical patches have independent zero-fuzz dry-run validation against that source subset. The public reproduction helpers are new and have syntax/dry-run checks, not independent full hardware testing.
 
@@ -60,6 +62,8 @@ Clone this repository and run the test from a local TTY. This intentionally disc
 ```bash
 git clone https://github.com/lbudzynowski/ath10k-qca6174-dma-fix.git
 cd ath10k-qca6174-dma-fix
+# Record the exact revision; independently reviewed revision must be supplied by the reviewer.
+git rev-parse HEAD
 # Replace the interface argument with your own Wi-Fi interface.
 bash scripts/test-reconnect.sh wlp43s0 | tee baseline.txt
 ```
@@ -68,28 +72,32 @@ Confirm MFP=yes and authorized=yes. If the stock module does not reproduce the f
 
 ### 2. Build from the signed Ubuntu repository (no root build)
 
+The operator originally downloaded the exact binary source from the signed Ubuntu stonking archive. Archive availability has not been independently reverified here. The official [Ubuntu snapshot service](https://snapshot.ubuntu.com/) documents APT snapshot selection; a candidate timestamp is `20261220T100000Z` (when the versions were present in the observed archive). **This is a candidate, not a verified snapshot**. On a disposable test VM, if the live archive no longer lists the exact version, try `sudo apt update --snapshot 20261220T100000Z` and inspect package policy; if not resolved, stop. Do not mix versions or bypass APT verification. The expected source archive is `linux-source-7.3.0_7.3.0-15.15_all.deb` in the Ubuntu main linux package pool. Exact signed index and payload readback remain a release-review blocker.
+
 Check that the exact source and headers are available:
 
 ```bash
 apt-cache policy linux-source-7.3.0 linux-headers-7.3.0-15-generic
-sudo apt-get -s install build-essential patch kmod mokutil iw   linux-headers-7.3.0-15-generic=7.3.0-15.15
+sudo apt-get -s install build-essential git patch kmod mokutil iw network-manager dracut-core util-linux   linux-headers-7.3.0-15-generic=7.3.0-15.15
 ```
 
-Review the simulation. Install missing dependencies only; do not remove or downgrade unrelated packages. `linux-headers-7.3.0-15` must resolve to the matching package. The build uses the Ubuntu binary source package `linux-source-7.3.0=7.3.0-15.15` (about 190 MB); no deb-src entry is necessary for that package. If this exact source/headers are unavailable, obtain them from an official signed archive or snapshot, or stop. Never relax APT signature checks. The module compiler should match the kernel compiler (original build showed GCC 15.3.0 on both). Install additional compiler/BTF dependencies only if required by the distro headers; a BTF skip due to missing vmlinux was observed in the original build.
+Review the simulation. Install missing dependencies only; do not remove or downgrade unrelated packages. `linux-headers-7.3.0-15` must resolve to the matching package. The build uses the Ubuntu binary source package `linux-source-7.3.0=7.3.0-15.15` (about 190 MB); no deb-src entry is necessary for that package. If this exact source/headers are unavailable, obtain them from an official signed archive or snapshot, or stop. Never relax APT signature checks. The tested dracut-based system supplied `lsinitrd` (provided by the dracut tooling); check `command -v lsinitrd` and the package simulation before installing any tooling. Do not replace the system initramfs generator just for this test. The module compiler should match the kernel compiler (original build showed GCC 15.3.0 on both). Install additional compiler/BTF dependencies only if required by the distro headers; a BTF skip due to missing vmlinux was observed in the original build.
 
 ```bash
-sudo apt-get --no-remove install build-essential patch kmod mokutil iw   linux-headers-7.3.0-15-generic=7.3.0-15.15
+sudo apt-get --no-remove install build-essential git patch kmod mokutil iw network-manager dracut-core util-linux   linux-headers-7.3.0-15-generic=7.3.0-15.15
 bash scripts/build.sh "$HOME/qca6174-dma-work"
 ```
 
-This downloads the source, extracts the entire ath directory, verifies patch hashes and applies **only** the isolated DMA patch. As in the original release, it sets the module's default Boolean to true in the local build (the raw diagnostic patch defaults to false), then compiles with matching headers. It stops on patch mismatch or version drift; it does not install modules. Outputs and build log are under the chosen new work directory. Check `modinfo -F vermagic` and the SHA256 manifest of the two modules. The original `sw-pmf-failed.patch` and `dma-hold-failed.patch` are negative experimental evidence; **do not install them**.
+This downloads the source, extracts the entire ath directory, verifies patch hashes and applies **only** the isolated DMA patch. It compiles with matching headers and leaves the Boolean OFF by default. To reproduce the historical persistence build, only after independent technical review, invoke the build with an additional `--historical-persistent-default` in a **different new directory**. The resulting build changes the one original default declaration (false to true), as tested historically; it is not proposed as a safe default for general systems. It stops on patch mismatch or version drift; it does not install modules. Outputs and build log are under the chosen new work directory. Check `modinfo -F vermagic` and the SHA256 manifest of the two modules. The original `sw-pmf-failed.patch` and `dma-hold-failed.patch` are negative experimental evidence; **do not install them**.
 
-### 3. Install only the two kernel-version-scoped overrides
+### 3. Historical installation method — gated pending review
 
-Review the helper script before running it. It refuses to overwrite an existing override, refuses unsupported Secure Boot state/device/firmware, checks IOMMU mode and no ath10k module in the current initramfs (requires `lsinitrd`, as used on tested system). It does not modify initramfs, kernel parameters or original modules, or reboot automatically. Use a local test host, not a remote-only machine.
+Do **not** run this section until an independent reviewer has approved the exact version and your local test/rollback environment. It documents the historical persistence experiment. Review the helper script before running it. It refuses to overwrite an existing override, refuses unsupported Secure Boot state/device/firmware, checks IOMMU mode and no ath10k module in the current initramfs (requires `lsinitrd`, as used on tested system). It does not modify initramfs, kernel parameters or original modules, or reboot automatically. Use a local test host, not a remote-only machine.
 
 ```bash
-sudo bash scripts/modules.sh install "$HOME/qca6174-dma-work"
+# Only after independent review, on the exact historical baseline:
+bash scripts/build.sh "$HOME/qca6174-dma-persistent-work" --historical-persistent-default
+sudo bash scripts/modules.sh install "$HOME/qca6174-dma-persistent-work" --historical-experiment
 ```
 
 Read the printed resolved module paths and save all work. Then reboot manually if the checks pass. The original Ubuntu drivers remain in the kernel directory. No global modprobe config and no DKMS. On reboot into another kernel release the overrides for 7.3.0-15 are not used; do not copy them onto another ABI.
@@ -118,7 +126,7 @@ Stop the temporary server afterwards. The original samples are in the evidence d
 
 ## Rollback
 
-From a local TTY or an alternate boot of the same installed system; use the same repository and working files. The helper verifies the two recorded override hashes and removes only those files and its own manifest. It regenerates the module index for 7.3.0-15 and shows original resolution. It does not touch the loaded module until reboot.
+From a local TTY or an alternate boot of the same installed system; use the same repository and working files. The helper verifies root ownership, exact paths, modes and the two recorded hashes and removes only those files and its own manifest. A root-private recovery copy is retained if module index regeneration or resolution fails. It regenerates the module index for 7.3.0-15 and shows original resolution. It does not touch the loaded module until reboot.
 
 ```bash
 sudo bash scripts/modules.sh rollback

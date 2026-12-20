@@ -3,7 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 die() { printf '%s\n' "$*" >&2; exit 1; }
-[[ $# = 1 && $EUID != 0 ]] || die 'Usage (unprivileged): bash scripts/build.sh NEW_WORK_DIRECTORY'
+[[ ($# = 1 || ($# = 2 && $2 = --historical-persistent-default)) && $EUID != 0 ]] || die 'Usage (unprivileged): bash scripts/build.sh NEW_WORK_DIRECTORY [--historical-persistent-default]'
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source /etc/os-release
 K=7.3.0-15-generic
@@ -35,7 +35,9 @@ patch --dry-run --fuzz=0 -p1 < "$repo/patches/isolated-dma.patch"
 patch --fuzz=0 -p1 < "$repo/patches/isolated-dma.patch"
 # Exact release-build change observed after the experimental tests.
 [[ $(grep -xc 'bool ath10k_haiyan_dma_bounce;' core.c) = 1 ]] || die 'Expected one module default declaration'
-sed -i 's/^bool ath10k_haiyan_dma_bounce;$/bool ath10k_haiyan_dma_bounce = true;/' core.c
+if [[ ${2:-} = --historical-persistent-default ]]; then
+  sed -i 's/^bool ath10k_haiyan_dma_bounce;$/bool ath10k_haiyan_dma_bounce = true;/' core.c
+fi
 make -C "/lib/modules/$K/build" M="$PWD" -j"${JOBS:-4}" modules 2>&1 | tee "$work/build.log"
 for m in ath10k_core ath10k_pci; do
   [[ $(modinfo -F vermagic "./$m.ko") = "$K "* ]] || die "Module ABI mismatch: $m"
